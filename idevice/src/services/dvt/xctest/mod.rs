@@ -2002,64 +2002,75 @@ impl XCUITestService {
                 .unwrap_or(16u8)
         };
 
-        // 3. Build XCTestConfiguration
-        let xctest_config = cfg.build_xctest_configuration(session_id, ios_major_version)?;
-
-        // 4. Connect to testmanagerd (ctrl + main) and DVT
-        let mut conns = connect_testmanagerd(&*self.provider, ios_major_version).await?;
-        let mut ctrl_proxy = TestManagerProxy::open(&mut conns.ctrl, ios_major_version).await?;
-        let mut main_proxy = TestManagerProxy::open(&mut conns.main, ios_major_version).await?;
-        let mut process_control = XCTestProcessControlChannel::open(&mut conns.dvt).await?;
-
-        let config_name = cfg.config_name().to_owned();
-        initialize_testmanager_sessions(&mut ctrl_proxy, &mut main_proxy, &xctest_config).await?;
-        register_early_driver_channel_handler(&mut conns.main, &xctest_config).await;
-        initialize_testmanager_daemon_sessions(
-            &mut ctrl_proxy,
-            &mut main_proxy,
+        let conns = connect_testmanagerd(&*self.provider, ios_major_version).await?;
+        run_session(
+            conns,
+            session_id,
+            xctest_path,
             ios_major_version,
-            &session_id,
-            &xctest_config,
-        )
-        .await?;
-
-        // Build launch environment from the config
-        let (launch_args, launch_env, launch_options) = build_launch_env(
-            ios_major_version,
-            &session_id,
-            &cfg.runner_app_path,
-            &cfg.runner_app_container,
-            &config_name,
-            &xctest_path,
-            cfg.runner_env.as_ref(),
-            cfg.runner_args.as_deref(),
-        );
-
-        let _pid = launch_and_authorize_test_runner(
-            &mut ctrl_proxy,
-            &mut process_control,
-            ios_major_version,
-            &cfg.runner_bundle_id,
-            launch_args,
-            launch_env,
-            launch_options,
-        )
-        .await?;
-
-        // 6-7. Wait for driver channel and start the test plan.
-        let driver_channel = start_test_plan_session(&mut conns.main, &mut main_proxy).await?;
-
-        // 8. Dispatch loop, raced against the runner connection dropping.
-        run_dispatch_loop_until_done_or_disconnect(
-            &mut conns.main,
-            driver_channel,
-            &xctest_config,
+            cfg,
             listener,
             timeout,
         )
-        .await?;
+        .await
+    }
 
-        Ok(())
+    /// Like [`Self::run`], over a tunnel that is already open (one from
+    /// remote pairing, say), with its RSD handshake: testmanagerd and
+    /// dtservicehub are reached through `handle` and no lockdown session is made.
+    pub async fn run_over_rsd<L: XCUITestListener>(
+        mut handle: crate::tcp::handle::AdapterHandle,
+        handshake: &RsdHandshake,
+        ios_major_version: u8,
+        cfg: TestConfig,
+        listener: &mut L,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<(), IdeviceError> {
+        let session_id = uuid::Uuid::new_v4();
+        let xctest_path = format!(
+            "/tmp/{}.xctestconfiguration",
+            session_id.to_string().to_uppercase()
+        );
+        let dvt = rsd_connect(
+            &mut handle,
+            handshake,
+            "com.apple.instruments.dtservicehub",
+            "dtservicehub",
+            true,
+        )
+        .await?;
+        let ctrl = rsd_connect(
+            &mut handle,
+            handshake,
+            TESTMANAGERD_RSD_SERVICE,
+            "testmanagerd-ctrl",
+            false,
+        )
+        .await?;
+        let main = rsd_connect(
+            &mut handle,
+            handshake,
+            TESTMANAGERD_RSD_SERVICE,
+            "testmanagerd-main",
+            false,
+        )
+        .await?;
+        let conns = TestManagerConnections {
+            ctrl,
+            main,
+            dvt,
+            rsd_handles: vec![handle],
+        };
+        run_session(
+            conns,
+            session_id,
+            xctest_path,
+            ios_major_version,
+            cfg,
+            listener,
+            timeout,
+        )
+        .await
     }
 
     /// Starts an XCTest runner intended to host WebDriverAgent and waits
@@ -2142,6 +2153,74 @@ impl XCUITestService {
         let bridge = WdaBridge::start_with_ports(self.provider.clone(), runner.ports()).await?;
         Ok(WdaBridgedRunHandle { runner, bridge })
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+/// The XCTest session over testmanagerd and DVT connections already made:
+/// configure it, launch the runner, and dispatch until it ends.
+async fn run_session<L: XCUITestListener>(
+    mut conns: TestManagerConnections,
+    session_id: uuid::Uuid,
+    xctest_path: String,
+    ios_major_version: u8,
+    cfg: TestConfig,
+    listener: &mut L,
+    timeout: Option<std::time::Duration>,
+) -> Result<(), IdeviceError> {
+    let xctest_config = cfg.build_xctest_configuration(session_id, ios_major_version)?;
+    let mut ctrl_proxy = TestManagerProxy::open(&mut conns.ctrl, ios_major_version).await?;
+    let mut main_proxy = TestManagerProxy::open(&mut conns.main, ios_major_version).await?;
+    let mut process_control = XCTestProcessControlChannel::open(&mut conns.dvt).await?;
+
+    let config_name = cfg.config_name().to_owned();
+    initialize_testmanager_sessions(&mut ctrl_proxy, &mut main_proxy, &xctest_config).await?;
+    register_early_driver_channel_handler(&mut conns.main, &xctest_config).await;
+    initialize_testmanager_daemon_sessions(
+        &mut ctrl_proxy,
+        &mut main_proxy,
+        ios_major_version,
+        &session_id,
+        &xctest_config,
+    )
+    .await?;
+
+    // Build launch environment from the config
+    let (launch_args, launch_env, launch_options) = build_launch_env(
+        ios_major_version,
+        &session_id,
+        &cfg.runner_app_path,
+        &cfg.runner_app_container,
+        &config_name,
+        &xctest_path,
+        cfg.runner_env.as_ref(),
+        cfg.runner_args.as_deref(),
+    );
+
+    let _pid = launch_and_authorize_test_runner(
+        &mut ctrl_proxy,
+        &mut process_control,
+        ios_major_version,
+        &cfg.runner_bundle_id,
+        launch_args,
+        launch_env,
+        launch_options,
+    )
+    .await?;
+
+    // 6-7. Wait for driver channel and start the test plan.
+    let driver_channel = start_test_plan_session(&mut conns.main, &mut main_proxy).await?;
+
+    // 8. Dispatch loop, raced against the runner connection dropping.
+    run_dispatch_loop_until_done_or_disconnect(
+        &mut conns.main,
+        driver_channel,
+        &xctest_config,
+        listener,
+        timeout,
+    )
+    .await?;
+
+    Ok(())
 }
 
 #[cfg(all(test, feature = "wda"))]
